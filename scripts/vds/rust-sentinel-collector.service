@@ -1,0 +1,29 @@
+[Unit]
+Description=Rust Sentinel local collector pilot
+After=local-fs.target
+
+[Service]
+Type=simple
+User=rust-sentinel
+Group=rust-sentinel
+UMask=0077
+ExecStart=/opt/rust-sentinel/sentinel-collector --socket /var/lib/rust-sentinel/events.sock --db /var/lib/rust-sentinel/events.sqlite --panel 127.0.0.1:8787
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/rust-sentinel
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=128M
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

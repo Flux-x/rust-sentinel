@@ -1,0 +1,29 @@
+[Unit]
+Description=Rust Sentinel read-only Linux agent pilot
+Requires=rust-sentinel-collector.service
+After=rust-sentinel-collector.service
+
+[Service]
+Type=simple
+User=rust-sentinel
+Group=rust-sentinel
+UMask=0077
+ExecStart=/opt/rust-sentinel/sentinel-agent --socket /var/lib/rust-sentinel/events.sock --interval-ms 2000
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=128M
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
