@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ struct Config {
     interval_ms: u64,
     watches: Vec<PathBuf>,
     auth_file: Option<PathBuf>,
+    auth_journal: bool,
     once: bool,
 }
 
@@ -44,9 +46,10 @@ fn config() -> Result<Config, String> {
                     args.next().ok_or("missing --auth-file value")?,
                 ))
             }
+            "--auth-journal" => cfg.auth_journal = true,
             "--once" => cfg.once = true,
             "--help" | "-h" => {
-                println!("sentinel-agent --socket PATH [--interval-ms N] [--watch PATH ...] [--auth-file PATH] [--once]");
+                println!("sentinel-agent --socket PATH [--interval-ms N] [--watch PATH ...] [--auth-file PATH | --auth-journal] [--once]");
                 std::process::exit(0);
             }
             _ => return Err(format!("unknown option: {arg}")),
@@ -58,7 +61,10 @@ fn config() -> Result<Config, String> {
     if cfg.interval_ms < 100 {
         return Err("--interval-ms must be >= 100".into());
     }
-    if cfg.auth_file.is_none() && Path::new("/var/log/auth.log").exists() {
+    if cfg.auth_journal && cfg.auth_file.is_some() {
+        return Err("choose --auth-file or --auth-journal".into());
+    }
+    if !cfg.auth_journal && cfg.auth_file.is_none() && Path::new("/var/log/auth.log").exists() {
         cfg.auth_file = Some(PathBuf::from("/var/log/auth.log"));
     }
     Ok(cfg)
@@ -240,6 +246,80 @@ fn read_auth_append(path: &Path, offset: &mut u64) -> std::io::Result<Vec<Value>
     Ok(text.lines().filter_map(auth_failure).collect())
 }
 
+fn journal_cursor_line(line: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    let cursor = value.get("__CURSOR")?.as_str()?;
+    if cursor.len() > 256
+        || !cursor
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b";=:_-.".contains(&b))
+    {
+        return None;
+    }
+    Some(cursor.to_owned())
+}
+
+fn journal_auth_line(line: &str) -> Option<Value> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    let message = value.get("MESSAGE")?.as_str()?;
+    auth_failure(&format!("sshd: {message}"))
+}
+
+fn journal_run(args: &[&str]) -> std::io::Result<String> {
+    let output = Command::new("journalctl").args(args).output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "journalctl status {}",
+            output.status
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn journal_latest_cursor() -> std::io::Result<Option<String>> {
+    let output = journal_run(&[
+        "--no-pager",
+        "--quiet",
+        "-o",
+        "json",
+        "-n",
+        "1",
+        "--output-fields=__CURSOR",
+    ])?;
+    Ok(output.lines().find_map(journal_cursor_line))
+}
+
+fn journal_auth_events(cursor: &mut Option<String>) -> std::io::Result<Vec<Value>> {
+    let mut args = vec![
+        "--no-pager",
+        "--quiet",
+        "-o",
+        "json",
+        "-t",
+        "sshd",
+        "-n",
+        "+512",
+        "--output-fields=MESSAGE,__CURSOR",
+    ];
+    if let Some(after) = cursor.as_deref() {
+        args.extend(["--after-cursor", after]);
+    } else {
+        // A journal with no cursor at startup is empty. Limit the fallback to fresh events.
+        args.extend(["--since", "now"]);
+    }
+    let output = journal_run(&args)?;
+    let mut events = Vec::new();
+    for line in output.lines() {
+        if let Some(next) = journal_cursor_line(line) {
+            *cursor = Some(next);
+        }
+        if let Some(event) = journal_auth_line(line) {
+            events.push(event);
+        }
+    }
+    Ok(events)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config()?;
     let mut old_processes = HashSet::new();
@@ -252,6 +332,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|p| fs::metadata(p).ok())
         .map(|m| m.len())
         .unwrap_or(0);
+    let mut journal_cursor = if cfg.auth_journal {
+        journal_latest_cursor()?
+    } else {
+        None
+    };
     loop {
         let current_processes = processes();
         old_processes.retain(|subject| current_processes.contains_key(subject));
@@ -304,6 +389,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(events) => pending_auth.extend(events),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => eprintln!("auth read: {e}"),
+            }
+        }
+        if cfg.auth_journal {
+            match journal_auth_events(&mut journal_cursor) {
+                Ok(events) => pending_auth.extend(events),
+                Err(e) => eprintln!("journal read: {e}"),
             }
         }
         let mut delivered = 0;
@@ -359,5 +450,19 @@ mod tests {
         file.write_all(b" port 22\n").unwrap();
         assert_eq!(read_auth_append(&path, &mut offset).unwrap().len(), 1);
         fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn journal_message_is_sanitized() {
+        let line = r#"{"MESSAGE":"Failed password for secret-user from 127.0.0.1 port 22","__CURSOR":"s=abc;i=1"}"#;
+        assert_eq!(journal_cursor_line(line).as_deref(), Some("s=abc;i=1"));
+        let summary = journal_auth_line(line).unwrap().to_string();
+        assert!(summary.contains("failed_password"));
+        assert!(summary.contains("127.0.0.1"));
+        assert!(!summary.contains("secret-user"));
+        assert!(!summary.contains("Failed password"));
+    }
+    #[test]
+    fn rejects_invalid_journal_cursor() {
+        assert!(journal_cursor_line(r#"{"__CURSOR":"bad cursor"}"#).is_none());
     }
 }

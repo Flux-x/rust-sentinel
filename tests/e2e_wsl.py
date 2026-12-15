@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import shutil
 import signal
 from pathlib import Path
 import socket
@@ -96,7 +97,8 @@ def main():
     args = parser.parse_args()
     collector_bin = args.bin_dir / "sentinel-collector"
     agent_bin = args.bin_dir / "sentinel-agent"
-    for binary in (collector_bin, agent_bin):
+    exporter_bin = args.bin_dir / "sentinel-export"
+    for binary in (collector_bin, agent_bin, exporter_bin):
         if not binary.is_file():
             raise SystemExit(f"missing {binary}; run cargo build --workspace")
 
@@ -224,8 +226,47 @@ def main():
             watched.write_text("changed after agent restart", encoding="utf-8")
             wait_for(lambda: count(db, "events", "file_changed") > file_changes, "agent restart observes change")
             results["agent_restart"] = "PASS"
+            if shutil.which("journalctl") and shutil.which("systemd-cat"):
+                stop(agent)
+                prior = count(db, "events", "ssh_auth_failure", "127.0.0.1")
+                agent = start([
+                    str(agent_bin), "--socket", str(uds), "--interval-ms", "250",
+                    "--auth-journal",
+                ])
+                time.sleep(1)
+                subprocess.run(
+                    ["systemd-cat", "-t", "sshd"],
+                    input="Failed password for sentinel-fixture from 127.0.0.1 port 22\n",
+                    text=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                )
+                wait_for(
+                    lambda: count(db, "events", "ssh_auth_failure", "127.0.0.1") > prior,
+                    "synthetic journald auth event",
+                )
+                assert "sentinel-fixture" not in str(db_rows(db)), "raw journal text escaped into SQLite"
+                results["synthetic_auth_journal"] = "PASS"
             results["sqlite_restart"] = "PASS"
             results["panel_local"] = "PASS"
+            assert not list(directory.glob("*.jsonl")), "export ran without explicit request"
+            results["export_default_off"] = "PASS"
+            json_export = directory / "export.jsonl"
+            subprocess.run([
+                str(exporter_bin), "--db", str(db), "--format", "json",
+                "--output", str(json_export),
+            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            assert json_export.stat().st_mode & 0o777 == 0o600
+            lines = [json.loads(line) for line in json_export.read_text().splitlines()]
+            assert lines and "Failed password" not in str(lines)
+            results["explicit_json_export"] = "PASS"
+            syslog_export = directory / "export.syslog"
+            subprocess.run([
+                str(exporter_bin), "--db", str(db), "--format", "syslog",
+                "--output", str(syslog_export),
+            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            assert syslog_export.stat().st_mode & 0o777 == 0o600
+            assert syslog_export.stat().st_size > 0
+            assert "Failed password" not in syslog_export.read_text()
+            results["explicit_syslog_export"] = "PASS"
         finally:
             for process in (agent, collector, sleeper):
                 stop(process)

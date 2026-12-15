@@ -34,13 +34,6 @@ const DETAIL_KEYS: &[&str] = &[
     "remote_port",
     "sha256",
     "auth_method",
-    "account",
-    "service",
-    "transport",
-    "address",
-    "port",
-    "path_hash",
-    "result",
 ];
 
 #[derive(Debug, Deserialize)]

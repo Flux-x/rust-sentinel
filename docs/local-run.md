@@ -41,3 +41,35 @@ The agent needs read access to each watched file. Authentication input, when
 used, should be an explicitly selected local fixture or log. The collector
 stores sanitized events; inspect the schema and tests before using sensitive
 production data. Stop both foreground processes with Ctrl+C.
+
+For SSH failures from the local system journal, replace `--auth-file` with
+`--auth-journal`. This is opt-in and requires permission to read the journal.
+It follows only entries tagged `sshd`, starting from the latest cursor; the
+agent parses the message locally and emits the result/address summary.
+
+Exports are separate and off by default. To create a local JSONL or Syslog
+snapshot, explicitly run one of these commands. The output path must not
+exist; the exporter creates it with mode `0600`.
+
+```bash
+./target/release/sentinel-export --db "$HOME/.local/state/sentinel/events.sqlite" \
+  --format json --output "$HOME/sentinel-snapshot.jsonl"
+./target/release/sentinel-export --db "$HOME/.local/state/sentinel/events.sqlite" \
+  --format syslog --output "$HOME/sentinel-snapshot.syslog"
+```
+
+These are local files. The Syslog format has not been tested for Wazuh
+compatibility.
+
+For journald-based SSH logs, run the agent with `--auth-journal` instead of
+`--auth-file PATH`. Grant the agent read access to the journal. Both modes emit
+only a failure category and remote IP; raw messages and user names stay local.
+
+Optional local export, never started automatically:
+
+```bash
+./target/release/sentinel-export --db "$HOME/.local/state/rust-sentinel/events.sqlite" --format json --output "$HOME/sentinel-events.jsonl"
+./target/release/sentinel-export --db "$HOME/.local/state/rust-sentinel/events.sqlite" --format syslog --output "$HOME/sentinel-events.syslog"
+```
+
+Outputs must be new paths; the exporter refuses to overwrite an existing file.

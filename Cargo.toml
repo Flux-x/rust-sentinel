@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/sentinel-agent", "crates/sentinel-collector"]
+members = ["crates/sentinel-agent", "crates/sentinel-collector", "crates/sentinel-export"]
 resolver = "2"
 
 [workspace.package]
