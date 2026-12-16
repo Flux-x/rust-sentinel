@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -76,8 +76,30 @@ fn event(kind: &str, subject: &str, details: Value) -> Value {
 
 fn send(socket: &Path, value: &Value) -> std::io::Result<()> {
     let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(value.to_string().as_bytes())?;
-    stream.write_all(b"\n")
+    stream.write_all(b"\n")?;
+    read_ack(&mut stream)
+}
+
+fn read_ack(stream: &mut impl Read) -> std::io::Result<()> {
+    let mut bytes = Vec::with_capacity(64);
+    for _ in 0..256 {
+        let mut byte = [0u8; 1];
+        if stream.read(&mut byte)? == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        }
+        if byte[0] == b'\n' {
+            let response: Value = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+            if response.get("ok").and_then(Value::as_bool) == Some(true) {
+                return Ok(());
+            }
+            return Err(std::io::Error::other("collector rejected event"));
+        }
+        bytes.push(byte[0]);
+    }
+    Err(std::io::Error::other("collector acknowledgement too large"))
 }
 
 fn processes() -> BTreeMap<String, Value> {
@@ -160,11 +182,7 @@ fn sockets() -> BTreeMap<String, (String, Value)> {
             } else {
                 "connection_seen"
             };
-            let subject = if listener {
-                format!("{proto}:{local}")
-            } else {
-                format!("{proto}:{local}>{remote}")
-            };
+            let subject = socket_subject(proto, &local, &remote, listener);
             let (local_addr, local_port) = local.rsplit_once(':').unwrap_or(("", ""));
             let (remote_addr, remote_port) = remote.rsplit_once(':').unwrap_or(("", ""));
             let details = json!({"protocol":proto,"local_addr":local_addr,"local_port":local_port,"remote_addr":remote_addr,"remote_port":remote_port});
@@ -172,6 +190,14 @@ fn sockets() -> BTreeMap<String, (String, Value)> {
         }
     }
     found
+}
+
+fn socket_subject(proto: &str, local: &str, remote: &str, listener: bool) -> String {
+    if listener {
+        format!("{proto}:{local}")
+    } else {
+        format!("connection:{proto}:{remote}")
+    }
 }
 
 fn digest_file(path: &Path) -> std::io::Result<String> {
@@ -266,14 +292,32 @@ fn journal_auth_line(line: &str) -> Option<Value> {
 }
 
 fn journal_run(args: &[&str]) -> std::io::Result<String> {
-    let output = Command::new("journalctl").args(args).output()?;
-    if !output.status.success() {
+    let mut child = Command::new("timeout")
+        .args(["-k", "1s", "3s", "journalctl"])
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut bytes = Vec::new();
+    child
+        .stdout
+        .take()
+        .expect("piped stdout")
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 1024 * 1024 {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(std::io::Error::other("journal output exceeds 1 MiB"));
+    }
+    let status = child.wait()?;
+    if !status.success() {
         return Err(std::io::Error::other(format!(
             "journalctl status {}",
-            output.status
+            status
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn journal_latest_cursor() -> std::io::Result<Option<String>> {
@@ -464,5 +508,53 @@ mod tests {
     #[test]
     fn rejects_invalid_journal_cursor() {
         assert!(journal_cursor_line(r#"{"__CURSOR":"bad cursor"}"#).is_none());
+    }
+    #[test]
+    fn delivery_requires_positive_collector_ack() {
+        assert!(read_ack(&mut std::io::Cursor::new(b"{\"ok\":true}\n")).is_ok());
+        assert!(read_ack(&mut std::io::Cursor::new(b"{\"ok\":false}\n")).is_err());
+        assert!(read_ack(&mut std::io::Cursor::new(b"{\"ok\":true}")).is_err());
+        assert!(read_ack(&mut std::io::Cursor::new(vec![b'x'; 300])).is_err());
+    }
+    #[test]
+    fn rejected_event_is_not_counted_as_delivered() {
+        use std::os::unix::net::UnixListener;
+        let socket =
+            std::env::temp_dir().join(format!("sentinel-agent-ack-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut byte = [0u8; 1];
+            while peer.read(&mut byte).unwrap() == 1 && byte[0] != b'\n' {}
+            peer.write_all(b"{\"ok\":false,\"error\":\"storage failure\"}\n")
+                .unwrap();
+        });
+        assert!(send(
+            &socket,
+            &event("process_seen", "1:init", json!({"pid":"1","exe":"init"}))
+        )
+        .is_err());
+        server.join().unwrap();
+        fs::remove_file(socket).unwrap();
+    }
+    #[test]
+    fn loopback_listener_and_connection_have_distinct_keys() {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let found = sockets();
+        let listen_key = format!("tcp:{addr}");
+        let connection_key = format!("connection:tcp:{addr}");
+        assert_eq!(
+            found.get(&listen_key).map(|(kind, _)| kind.as_str()),
+            Some("listener_seen")
+        );
+        assert_eq!(
+            found.get(&connection_key).map(|(kind, _)| kind.as_str()),
+            Some("connection_seen")
+        );
+        drop((client, server, listener));
     }
 }

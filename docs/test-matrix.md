@@ -67,3 +67,35 @@ authentication log. The mock receiver accepted only a minimal alert summary.
 - `cargo test --workspace --quiet`: 9/9 unit tests pass (agent 6, collector 2, exporter 1).
 - `cargo build --release --workspace --quiet`: pass.
 - `python3 tests/e2e_wsl.py --bin-dir target/release`: exit 0, 20/20 checks pass against release binaries, including journal, exporter, recovery, storage, panel and the grouped-count summary API. The summary test compares API counts with SQLite after stopping the agent to avoid a race.
+
+## VDS live regression script
+
+Run the isolated wrapper on Debian WSL before VDS deployment:
+
+```bash
+python3 tests/live_vds.py --isolated-only --bin-dir "$PWD/target/debug"
+```
+
+On VDS, run as root only after the pilot services are installed:
+
+```bash
+python3 tests/live_vds.py \
+  --bin-dir /opt/rust-sentinel \
+  --service-user rust-sentinel \
+  --live-db /var/lib/rust-sentinel/events.sqlite \
+  --live-socket /var/lib/rust-sentinel/events.sock \
+  --live-panel http://127.0.0.1:8787 \
+  --live-canary /var/lib/rust-sentinel/integrity-canary.txt
+```
+
+The script reads live SQLite counts, socket type, panel health/summary, then
+submits one synthetic journald message tagged `sshd` with test-only
+`127.0.0.254`. It modifies and restores only the named private canary. The
+20-check isolated regression runs as `rust-sentinel` with temporary journal
+access through `runuser`; it uses separate processes, socket, database and
+loopback panel. It does not restart deployed services. Output contains status
+and counts, no live event contents.
+
+WSL dry run after the agent connection/listener key fix: `cargo build
+--workspace` passed; `live_vds.py --isolated-only` exited 0 with
+`isolated_checks_passed: 20` and `isolated_regression: PASS`.

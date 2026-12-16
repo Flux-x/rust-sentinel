@@ -33,8 +33,11 @@ def wait_for(predicate, label, timeout=20):
 
 def send(socket_path, event):
     with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(3)
         connection.connect(str(socket_path))
         connection.sendall((json.dumps(event) + "\n").encode())
+        with connection.makefile("rb") as response:
+            assert json.loads(response.readline(256)).get("ok") is True
 
 
 def event(kind, subject="fixture"):
@@ -286,6 +289,29 @@ def main():
             assert syslog_export.stat().st_size > 0
             assert "Failed password" not in syslog_export.read_text()
             results["explicit_syslog_export"] = "PASS"
+            # Exercise retention and opt-in target rules in a running collector,
+            # using only the already isolated fixture database.
+            stop(collector)
+            collector = start(collector_cmd + ["--max-events", "128", "--max-alerts", "128",
+                                                "--allowed-remote", "127.0.0.1"])
+            wait_for(lambda: urlopen(panel + "/health", timeout=1).status == 200, "limited collector restart")
+            allowed = event("connection_seen", "connection:tcp:127.0.0.1:42")
+            allowed["details"] = {"remote_addr": "127.0.0.1", "remote_port": "42"}
+            send(uds, allowed)
+            assert count(db, "alerts", "unexpected_connection") == 0
+            unexpected = event("connection_seen", "connection:tcp:127.0.0.2:42")
+            unexpected["details"] = {"remote_addr": "127.0.0.2", "remote_port": "42"}
+            send(uds, unexpected)
+            send(uds, unexpected)
+            assert count(db, "alerts", "unexpected_connection") == 1
+            results["allowed_remote_policy"] = "PASS"
+            for index in range(512):
+                send(uds, event("file_changed", f"retention-fixture-{index}"))
+            assert count(db, "events") <= 255
+            assert count(db, "alerts") <= 255
+            with sqlite3.connect(db) as connection:
+                assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            results["bounded_retention_live"] = "PASS"
         finally:
             for process in (agent, collector, sleeper):
                 stop(process)

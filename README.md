@@ -10,4 +10,6 @@ JSON Lines and Syslog text export use a separate `sentinel-export` executable. I
 
 See `docs/` for the live test matrix and deployment status.
 
+Latest [hardening and live evidence](docs/hardening-20261216.md): acknowledged delivery, bounded retention, explicit target policy and real VDS fault/recovery checks. Connection alerts require `--allowed-remote IP`; without it, connections are recorded without destination warnings.
+
 On Debian, install Rust/Cargo and run `bash scripts/run-local.sh` from this directory. Pass only files you deliberately want hashed as arguments, for example `bash scripts/run-local.sh "$HOME/config.ini"`. The panel stays on `127.0.0.1:8787`; all data stays in `~/.local/state/rust-sentinel` unless `SENTINEL_STATE_DIR` is set.

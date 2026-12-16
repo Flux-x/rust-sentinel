@@ -12,9 +12,9 @@
     "semantic_hash": ""
   },
   "crates/sentinel-agent/src/main.rs": {
-    "mtime": 1797378428.4951787,
-    "seen": 1797379242.719029,
-    "ast_hash": "30588068d22968cd3162b924cf419b67",
+    "mtime": 1797399480.6239562,
+    "seen": 1797399809.579672,
+    "ast_hash": "7809d7b4c83692dfa5466b81fa7a4a31",
     "semantic_hash": ""
   },
   "crates/sentinel-collector/Cargo.toml": {
@@ -24,9 +24,9 @@
     "semantic_hash": ""
   },
   "crates/sentinel-collector/src/main.rs": {
-    "mtime": 1797379475.70145,
-    "seen": 1797379640.9367821,
-    "ast_hash": "9fa95bce855ceea14576b4ea635729df",
+    "mtime": 1797399488.2079537,
+    "seen": 1797399809.579679,
+    "ast_hash": "aa7c04823ec60fe340111e1e7edde85d",
     "semantic_hash": ""
   },
   "crates/sentinel-export/Cargo.toml": {
@@ -54,15 +54,15 @@
     "semantic_hash": ""
   },
   "tests/e2e_wsl.py": {
-    "mtime": 1797379488.9388611,
-    "seen": 1797379640.9367945,
-    "ast_hash": "aa0c0e5e51d9fe9b9e13ba1545860ce8",
+    "mtime": 1797399704.364966,
+    "seen": 1797399809.579691,
+    "ast_hash": "197d1b2cb59572df0914010ddc940d37",
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1797379628.8042276,
-    "seen": 1797379640.936797,
-    "ast_hash": "73fab421dd657e1ddecedfa5504f4063",
+    "mtime": 1797399799.904857,
+    "seen": 1797399809.579697,
+    "ast_hash": "3fe5ab5b30d8cb90d935fa462ded6a3c",
     "semantic_hash": ""
   },
   "docs/local-run.md": {
@@ -72,15 +72,27 @@
     "semantic_hash": ""
   },
   "docs/test-matrix.md": {
-    "mtime": 1797379628.8021832,
-    "seen": 1797379640.936802,
-    "ast_hash": "9e11d69a15b1ef6c2d0d6598c6129f42",
+    "mtime": 1797399649.4899054,
+    "seen": 1797399809.5797043,
+    "ast_hash": "a4f437f89766c3947714a688c928b6da",
     "semantic_hash": ""
   },
   "docs/vds-pilot.md": {
-    "mtime": 1797379628.8037019,
-    "seen": 1797379640.936804,
-    "ast_hash": "8ed30cdda283138ca1d77a144efba72e",
+    "mtime": 1797379713.5118086,
+    "seen": 1797399809.5797067,
+    "ast_hash": "6c11c450084abbe2ca3cafd407af7e01",
+    "semantic_hash": ""
+  },
+  "tests/live_vds.py": {
+    "mtime": 1797399286.2712793,
+    "seen": 1797399809.5796938,
+    "ast_hash": "0f7c0c2a0ecd3318da3b03904070a477",
+    "semantic_hash": ""
+  },
+  "docs/hardening-20261216.md": {
+    "mtime": 1797399799.902568,
+    "seen": 1797399809.579699,
+    "ast_hash": "e42c3cbfd0941758491ac3e93e6f7b84",
     "semantic_hash": ""
   }
 }

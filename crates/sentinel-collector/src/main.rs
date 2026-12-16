@@ -78,15 +78,60 @@ fn validate(line: &str) -> Result<Event, String> {
 
 fn open_db(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open(path)?;
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA journal_size_limit=4194304;
         CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, kind TEXT NOT NULL, subject TEXT NOT NULL, source TEXT NOT NULL, details_json TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS events_window ON events(kind, subject, ts);
         CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, kind TEXT NOT NULL, subject TEXT NOT NULL, count INTEGER NOT NULL);
-        CREATE INDEX IF NOT EXISTS alerts_window ON alerts(kind, subject, ts);")?;
+        CREATE INDEX IF NOT EXISTS alerts_window ON alerts(kind, subject, ts);
+        CREATE TABLE IF NOT EXISTS known_listeners(subject TEXT PRIMARY KEY, first_seen INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS alert_suppression(kind TEXT NOT NULL, subject TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(kind,subject));
+        INSERT OR IGNORE INTO known_listeners(subject,first_seen) SELECT subject,min(ts) FROM events WHERE kind='listener_seen' GROUP BY subject;
+        INSERT OR IGNORE INTO alert_suppression(kind,subject,ts) SELECT kind,subject,max(ts) FROM alerts WHERE ts >= strftime('%s','now')-60 GROUP BY kind,subject;")?;
     Ok(db)
 }
 
-fn record(db: &Connection, e: &Event) -> rusqlite::Result<bool> {
+#[derive(Clone)]
+struct Limits {
+    max_events: i64,
+    max_alerts: i64,
+    allowed_remote: Vec<String>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_events: 100_000,
+            max_alerts: 10_000,
+            allowed_remote: Vec::new(),
+        }
+    }
+}
+
+fn prune(db: &Connection, limits: &Limits) -> rusqlite::Result<()> {
+    db.execute(
+        "DELETE FROM events WHERE id <= (SELECT max(id) - ?1 FROM events)",
+        params![limits.max_events],
+    )?;
+    db.execute(
+        "DELETE FROM alerts WHERE id <= (SELECT max(id) - ?1 FROM alerts)",
+        params![limits.max_alerts],
+    )?;
+    db.execute(
+        "DELETE FROM alert_suppression WHERE ts < ?1",
+        params![Utc::now().timestamp() - 60],
+    )?;
+    db.execute("DELETE FROM known_listeners WHERE rowid <= (SELECT max(rowid) - 100000 FROM known_listeners)", [])?;
+    Ok(())
+}
+
+fn record(db: &Connection, e: &Event, limits: &Limits) -> rusqlite::Result<bool> {
+    let tx = db.unchecked_transaction()?;
+    let alert = record_inner(&tx, e, limits)?;
+    tx.commit()?;
+    Ok(alert)
+}
+
+fn record_inner(db: &Connection, e: &Event, limits: &Limits) -> rusqlite::Result<bool> {
     let now = Utc::now().timestamp();
     let rule_subject = if e.kind == "ssh_auth_failure" {
         e.details
@@ -97,11 +142,14 @@ fn record(db: &Connection, e: &Event) -> rusqlite::Result<bool> {
     } else {
         &e.subject
     };
-    let previous: i64 = db.query_row(
-        "SELECT count(*) FROM events WHERE kind=?1 AND subject=?2",
-        params![e.kind, rule_subject],
-        |r| r.get(0),
-    )?;
+    let new_listener = if e.kind == "listener_seen" {
+        db.execute(
+            "INSERT OR IGNORE INTO known_listeners(subject,first_seen) VALUES(?1,?2)",
+            params![rule_subject, now],
+        )? == 1
+    } else {
+        false
+    };
     db.execute(
         "INSERT INTO events(ts,kind,subject,source,details_json) VALUES(?1,?2,?3,?4,?5)",
         params![
@@ -112,9 +160,19 @@ fn record(db: &Connection, e: &Event) -> rusqlite::Result<bool> {
             serde_json::to_string(&e.details).unwrap_or_default()
         ],
     )?;
+    if db.last_insert_rowid() % 128 == 0 {
+        prune(db, limits)?;
+    }
     let (alert_kind, count) = match e.kind.as_str() {
-        "listener_seen" if previous == 0 => ("new_listener", 1),
-        "connection_seen" if previous == 0 => ("new_connection", 1),
+        "listener_seen" if new_listener => ("new_listener", 1),
+        "connection_seen"
+            if !limits.allowed_remote.is_empty()
+                && e.details
+                    .get("remote_addr")
+                    .is_some_and(|addr| !limits.allowed_remote.contains(addr)) =>
+        {
+            ("unexpected_connection", 1)
+        }
         "file_changed" => ("file_changed", 1),
         "ssh_auth_failure" => {
             let count: i64 = db.query_row("SELECT count(*) FROM events WHERE kind='ssh_auth_failure' AND subject=?1 AND ts>=?2", params![rule_subject, now - 60], |r| r.get(0))?;
@@ -126,7 +184,7 @@ fn record(db: &Connection, e: &Event) -> rusqlite::Result<bool> {
         _ => return Ok(false),
     };
     let last: Option<i64> = db.query_row(
-        "SELECT max(ts) FROM alerts WHERE kind=?1 AND subject=?2",
+        "SELECT max(ts) FROM alert_suppression WHERE kind=?1 AND subject=?2",
         params![alert_kind, rule_subject],
         |r| r.get(0),
     )?;
@@ -137,6 +195,11 @@ fn record(db: &Connection, e: &Event) -> rusqlite::Result<bool> {
         "INSERT INTO alerts(ts,kind,subject,count) VALUES(?1,?2,?3,?4)",
         params![now, alert_kind, rule_subject, count],
     )?;
+    let alert_id = db.last_insert_rowid();
+    db.execute("INSERT INTO alert_suppression(kind,subject,ts) VALUES(?1,?2,?3) ON CONFLICT(kind,subject) DO UPDATE SET ts=excluded.ts", params![alert_kind, rule_subject, now])?;
+    if alert_id % 128 == 0 {
+        prune(db, limits)?;
+    }
     Ok(true)
 }
 
@@ -179,7 +242,12 @@ fn deliver_mock(addr: &str, e: &Event) {
     }
 }
 
-fn handle_client(stream: UnixStream, db: Arc<Mutex<Connection>>, webhook: Option<String>) {
+fn handle_client(
+    stream: UnixStream,
+    db: Arc<Mutex<Connection>>,
+    webhook: Option<String>,
+    limits: Limits,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut writer = match stream.try_clone() {
         Ok(s) => s,
@@ -201,7 +269,7 @@ fn handle_client(stream: UnixStream, db: Arc<Mutex<Connection>>, webhook: Option
         {
             Some(e) => {
                 let result = match db.lock() {
-                    Ok(g) => record(&g, &e).map_err(|_| ()),
+                    Ok(g) => record(&g, &e, &limits).map_err(|_| ()),
                     Err(_) => Err(()),
                 };
                 match result {
@@ -336,6 +404,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut db_path = PathBuf::from("sentinel.sqlite3");
     let mut panel = String::from("127.0.0.1:8787");
     let mut webhook: Option<String> = None;
+    let mut limits = Limits::default();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let value = args.next().ok_or("missing option value")?;
@@ -344,11 +413,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--db" => db_path = value.into(),
             "--panel" => panel = value,
             "--webhook" => webhook = Some(value),
+            "--max-events" => limits.max_events = value.parse()?,
+            "--max-alerts" => limits.max_alerts = value.parse()?,
+            "--allowed-remote" => limits.allowed_remote.push(value),
             _ => return Err(format!("unknown option: {arg}").into()),
         }
     }
     if !panel.starts_with("127.0.0.1:") && !panel.starts_with("[::1]:") {
         return Err("panel must bind loopback".into());
+    }
+    if limits.max_events < 5 || limits.max_alerts < 1 {
+        return Err("retention limits too small".into());
+    }
+    if limits
+        .allowed_remote
+        .iter()
+        .any(|ip| ip.parse::<std::net::IpAddr>().is_err())
+    {
+        return Err("allowed remote must be an IP address".into());
     }
     if let Some(addr) = &webhook {
         if !addr.starts_with("127.0.0.1:") || addr.parse::<std::net::SocketAddr>().is_err() {
@@ -371,7 +453,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::fs::PermissionsExt;
     permissions.set_mode(0o600);
     fs::set_permissions(&socket, permissions)?;
-    let db = Arc::new(Mutex::new(open_db(&db_path)?));
+    let opened = open_db(&db_path)?;
+    prune(&opened, &limits)?;
+    let db = Arc::new(Mutex::new(opened));
     let http = TcpListener::bind(&panel)?;
     let panel_db = db.clone();
     thread::spawn(move || {
@@ -394,9 +478,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let db = db.clone();
         let webhook = webhook.clone();
+        let limits = limits.clone();
         let active = active.clone();
         thread::spawn(move || {
-            handle_client(conn, db, webhook);
+            handle_client(conn, db, webhook, limits);
             active.fetch_sub(1, Ordering::SeqCst);
         });
     }
@@ -415,7 +500,7 @@ mod tests {
     #[test]
     fn ssh_threshold_and_suppression() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE events(id INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,subject TEXT,source TEXT,details_json TEXT);CREATE TABLE alerts(id INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,subject TEXT,count INTEGER);").unwrap();
+        db.execute_batch("CREATE TABLE events(id INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,subject TEXT,source TEXT,details_json TEXT);CREATE TABLE alerts(id INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,subject TEXT,count INTEGER);CREATE TABLE known_listeners(subject TEXT PRIMARY KEY,first_seen INTEGER);CREATE TABLE alert_suppression(kind TEXT,subject TEXT,ts INTEGER,PRIMARY KEY(kind,subject));").unwrap();
         let event = Event {
             schema_version: 1,
             timestamp: Utc::now().to_rfc3339(),
@@ -425,9 +510,119 @@ mod tests {
             details: BTreeMap::new(),
         };
         for _ in 0..4 {
-            assert!(!record(&db, &event).unwrap());
+            assert!(!record(&db, &event, &Limits::default()).unwrap());
         }
-        assert!(record(&db, &event).unwrap());
-        assert!(!record(&db, &event).unwrap());
+        assert!(record(&db, &event, &Limits::default()).unwrap());
+        assert!(!record(&db, &event, &Limits::default()).unwrap());
+    }
+
+    #[test]
+    fn pruning_keeps_listener_baseline() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE events(id INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,subject TEXT,source TEXT,details_json TEXT);CREATE TABLE alerts(id INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,subject TEXT,count INTEGER);CREATE TABLE known_listeners(subject TEXT PRIMARY KEY,first_seen INTEGER);CREATE TABLE alert_suppression(kind TEXT,subject TEXT,ts INTEGER,PRIMARY KEY(kind,subject));").unwrap();
+        let limits = Limits {
+            max_events: 5,
+            max_alerts: 5,
+            allowed_remote: Vec::new(),
+        };
+        let mut event = Event {
+            schema_version: 1,
+            timestamp: Utc::now().to_rfc3339(),
+            source: "synthetic".into(),
+            kind: "listener_seen".into(),
+            subject: "tcp:127.0.0.1:12345".into(),
+            details: BTreeMap::new(),
+        };
+        assert!(record(&db, &event, &limits).unwrap());
+        event.kind = "process_seen".into();
+        for _ in 0..130 {
+            assert!(!record(&db, &event, &limits).unwrap());
+        }
+        let kept: i64 = db
+            .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert!(kept <= 5 + 127);
+        event.kind = "listener_seen".into();
+        assert!(!record(&db, &event, &limits).unwrap());
+    }
+
+    #[test]
+    fn listener_baseline_survives_reopen() {
+        let path = std::env::temp_dir().join(format!(
+            "sentinel-collector-test-{}-{}.sqlite3",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let event = Event {
+            schema_version: 1,
+            timestamp: Utc::now().to_rfc3339(),
+            source: "synthetic".into(),
+            kind: "listener_seen".into(),
+            subject: "tcp:127.0.0.1:12346".into(),
+            details: BTreeMap::new(),
+        };
+        let db = open_db(&path).unwrap();
+        assert!(record(&db, &event, &Limits::default()).unwrap());
+        drop(db);
+        let db = open_db(&path).unwrap();
+        assert!(!record(&db, &event, &Limits::default()).unwrap());
+        drop(db);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn remote_allowlist_is_opt_in_and_suppressed() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE events(id INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,subject TEXT,source TEXT,details_json TEXT);CREATE TABLE alerts(id INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,subject TEXT,count INTEGER);CREATE TABLE known_listeners(subject TEXT PRIMARY KEY,first_seen INTEGER);CREATE TABLE alert_suppression(kind TEXT,subject TEXT,ts INTEGER,PRIMARY KEY(kind,subject));").unwrap();
+        let mut details = BTreeMap::new();
+        details.insert("remote_addr".into(), "198.51.100.10".into());
+        let event = Event {
+            schema_version: 1,
+            timestamp: Utc::now().to_rfc3339(),
+            source: "synthetic".into(),
+            kind: "connection_seen".into(),
+            subject: "tcp:198.51.100.10:443".into(),
+            details,
+        };
+        assert!(!record(&db, &event, &Limits::default()).unwrap());
+        let approved = Limits {
+            allowed_remote: vec!["198.51.100.10".into()],
+            ..Limits::default()
+        };
+        assert!(!record(&db, &event, &approved).unwrap());
+        let unexpected = Limits {
+            allowed_remote: vec!["203.0.113.10".into()],
+            ..Limits::default()
+        };
+        assert!(record(&db, &event, &unexpected).unwrap());
+        assert!(!record(&db, &event, &unexpected).unwrap());
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM alerts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn failed_alert_rolls_back_event_and_baseline() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE events(id INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,subject TEXT,source TEXT,details_json TEXT);CREATE TABLE alerts(id INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,subject TEXT,count INTEGER);CREATE TABLE known_listeners(subject TEXT PRIMARY KEY,first_seen INTEGER);CREATE TABLE alert_suppression(kind TEXT,subject TEXT,ts INTEGER,PRIMARY KEY(kind,subject));CREATE TRIGGER reject_alert BEFORE INSERT ON alerts BEGIN SELECT RAISE(FAIL,'test rejection'); END;").unwrap();
+        let event = Event {
+            schema_version: 1,
+            timestamp: Utc::now().to_rfc3339(),
+            source: "synthetic".into(),
+            kind: "listener_seen".into(),
+            subject: "tcp:127.0.0.1:12347".into(),
+            details: BTreeMap::new(),
+        };
+        assert!(record(&db, &event, &Limits::default()).is_err());
+        let events: i64 = db
+            .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        let baseline: i64 = db
+            .query_row("SELECT count(*) FROM known_listeners", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((events, baseline), (0, 0));
     }
 }
