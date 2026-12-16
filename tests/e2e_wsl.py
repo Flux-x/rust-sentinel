@@ -245,6 +245,25 @@ def main():
                 )
                 assert "sentinel-fixture" not in str(db_rows(db)), "raw journal text escaped into SQLite"
                 results["synthetic_auth_journal"] = "PASS"
+            # Antigravity supplied the summary assertions; freeze the agent first
+            # so API and SQLite counts cannot race during comparison.
+            stop(agent)
+            with urlopen(panel + "/api/summary", timeout=5) as response:
+                assert response.status == 200
+                summary = json.load(response)
+            assert set(summary) == {"events", "alerts"}
+            forbidden = {"subject", "raw", "raw_event", "event", "pid", "cmdline", "ts", "timestamp"}
+            for bucket in ("events", "alerts"):
+                assert isinstance(summary[bucket], dict)
+                assert forbidden.isdisjoint(summary[bucket])
+                assert all(isinstance(value, int) and not isinstance(value, bool) for value in summary[bucket].values())
+            for kind in ("process_seen", "listener_seen", "connection_seen"):
+                assert summary["events"].get(kind, 0) > 0
+            with sqlite3.connect(db) as connection:
+                expected_events = dict(connection.execute("SELECT kind,count(*) FROM events GROUP BY kind"))
+                expected_alerts = dict(connection.execute("SELECT kind,count(*) FROM alerts GROUP BY kind"))
+            assert summary == {"events": expected_events, "alerts": expected_alerts}
+            results["summary_api"] = "PASS"
             results["sqlite_restart"] = "PASS"
             results["panel_local"] = "PASS"
             assert not list(directory.glob("*.jsonl")), "export ran without explicit request"

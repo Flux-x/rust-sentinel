@@ -251,6 +251,40 @@ fn panel_response(mut stream: TcpStream, db: &Arc<Mutex<Connection>>) {
     let request = String::from_utf8_lossy(&buf[..n]);
     let (status, body, content_type) = if request.starts_with("GET /health ") {
         ("200 OK", json!({"ok":true}), "application/json")
+    } else if request.starts_with("GET /api/summary ") {
+        // Antigravity supplied the grouped-count query; adapted to this HTTP dispatcher.
+        let summary: Result<Value, ()> = (|| {
+            let conn = db.lock().map_err(|_| ())?;
+            let count_by_kind = |sql: &str| -> rusqlite::Result<BTreeMap<String, i64>> {
+                let mut stmt = conn.prepare(sql)?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?;
+                let mut counts = BTreeMap::new();
+                for row in rows {
+                    let (kind, count) = row?;
+                    counts.insert(kind, count);
+                }
+                Ok(counts)
+            };
+            let events = count_by_kind(
+                "SELECT kind, COUNT(*) FROM events GROUP BY kind ORDER BY kind LIMIT 100",
+            )
+            .map_err(|_| ())?;
+            let alerts = count_by_kind(
+                "SELECT kind, COUNT(*) FROM alerts GROUP BY kind ORDER BY kind LIMIT 100",
+            )
+            .map_err(|_| ())?;
+            Ok(json!({"events": events, "alerts": alerts}))
+        })();
+        match summary {
+            Ok(body) => ("200 OK", body, "application/json"),
+            Err(()) => (
+                "503 Service Unavailable",
+                json!({"error":"database unavailable"}),
+                "application/json",
+            ),
+        }
     } else if request.starts_with("GET /api/alerts ") {
         let mut alerts = Vec::<Value>::new();
         if let Ok(db) = db.lock() {
@@ -277,7 +311,7 @@ fn panel_response(mut stream: TcpStream, db: &Arc<Mutex<Connection>>) {
         }
         ("200 OK", json!(events), "application/json")
     } else if request.starts_with("GET / ") {
-        let html = "<!doctype html><meta charset=utf-8><title>Rust Sentinel</title><style>body{font:16px system-ui;max-width:950px;margin:3rem auto;background:#101722;color:#e8eef5}h1{color:#8fdbca}pre{white-space:pre-wrap;background:#202b39;padding:1rem;border-radius:8px}</style><h1>Rust Sentinel</h1><h2>Alerts</h2><pre id=alerts>Loading</pre><h2>Recent events</h2><pre id=events>Loading</pre><script>for(const name of ['alerts','events'])fetch('/api/'+name).then(r=>r.json()).then(x=>document.getElementById(name).textContent=JSON.stringify(x,null,2))</script>";
+        let html = "<!doctype html><meta charset=utf-8><title>Rust Sentinel</title><style>body{font:16px system-ui;max-width:950px;margin:3rem auto;background:#101722;color:#e8eef5}h1{color:#8fdbca}pre{white-space:pre-wrap;background:#202b39;padding:1rem;border-radius:8px}</style><h1>Rust Sentinel</h1><h2>Summary by kind</h2><pre id=summary>Loading</pre><h2>Alerts</h2><pre id=alerts>Loading</pre><h2>Recent events</h2><pre id=events>Loading</pre><script>for(const name of ['summary','alerts','events'])fetch('/api/'+name).then(r=>r.json()).then(x=>document.getElementById(name).textContent=JSON.stringify(x,null,2))</script>";
         let header = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", html.len());
         let _ = stream.write_all(header.as_bytes());
         let _ = stream.write_all(html.as_bytes());

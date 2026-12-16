@@ -66,4 +66,4 @@ authentication log. The mock receiver accepted only a minimal alert summary.
 - `cargo fmt --all -- --check`: pass.
 - `cargo test --workspace --quiet`: 9/9 unit tests pass (agent 6, collector 2, exporter 1).
 - `cargo build --release --workspace --quiet`: pass.
-- `python3 tests/e2e_wsl.py --bin-dir target/release`: exit 0, 19/19 checks pass against release binaries, including journal, exporter, recovery, storage and panel paths.
+- `python3 tests/e2e_wsl.py --bin-dir target/release`: exit 0, 20/20 checks pass against release binaries, including journal, exporter, recovery, storage, panel and the grouped-count summary API. The summary test compares API counts with SQLite after stopping the agent to avoid a race.

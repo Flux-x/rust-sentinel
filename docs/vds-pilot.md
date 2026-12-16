@@ -28,3 +28,14 @@ The VDS uses journald for SSH. The updated agent explicitly enables `--auth-jour
 - Existing SSH journal records are readable, but no real failure arrived after the adapter started. Live failure ingestion on VDS is therefore **not yet directly observed**. No authentication attempt was made.
 - At 23:52 UTC, both units remained `active`, `NRestarts=0`, with zero recent error-priority journal entries. Agent memory was 1,273,856 bytes and cumulative CPU time 421,800,000 ns; collector memory was 1,945,600 bytes and cumulative CPU time 136,284,000 ns. The panel still answered `/health`; no export output file existed in the state directory.
 - At 23:58 UTC, both units were still `active`, `NRestarts=0`, and `/health` passed; zero error-priority entries in the preceding ten minutes. Agent memory was 1,265,664 bytes and cumulative CPU 2,724,142,000 ns; collector memory was 2,498,560 bytes and cumulative CPU 489,421,000 ns. The agent CPU delta from 23:52 to 23:58 is about 0.6% of one core; this short pilot does not establish a long-term load bound.
+
+## Summary API update: 2026-12-16 00:04 UTC
+
+- Antigravity supplied a grouped-count implementation snippet and test assertions. Codex adapted them to the collector's HTTP dispatcher and test harness. WSL release build, 9 unit tests and 20/20 end-to-end checks passed before VDS update.
+- The prior collector (`c247b9382cce55b5c35ea379f6befcd6397d96affd528b6a4ccf2d543e52bd31`) was saved as `/opt/rust-sentinel/rollback-20261216/sentinel-collector-v2`. The collector restart also restarted the agent because its then-current unit used `Requires=`. New collector SHA-256 was `e0d94b0bac91fc13dc66dcb51c9e8fd932730f6b8725d81a23852f326d9a6673`.
+- An immediate health request raced the service startup and briefly failed. A follow-up check showed both units `active`, `NRestarts=0`, `/health` OK, `/api/summary` returning `events` and `alerts` count groups, with collector memory 2,146,304 bytes. No existing service or firewall rule changed.
+
+## Dependency recovery check: 2026-12-16 00:08 UTC
+
+- Changed the agent unit from `Requires=` to `Wants=` for the collector, keeping `After=`. Its previous unit is backed up as `/opt/rust-sentinel/rollback-20261216/rust-sentinel-agent-v2.service`.
+- Restarted the agent once to load the unit, then restarted the collector. The agent PID stayed `1445299` across the collector restart. Both units remained `active`, `/health` returned OK, and `/api/summary` returned `events` and `alerts`. This verifies the live agent survives a collector restart and reconnects without changing existing services.

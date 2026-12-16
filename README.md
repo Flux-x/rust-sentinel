@@ -4,7 +4,7 @@ Defensive, local-only Linux telemetry prototype. Debian WSL is the first test ta
 
 No remote collection, automatic blocking, remote actions, packet content, process arguments, or raw authentication logs.
 
-The panel shows event time, kind, source, subject and allowed metadata, plus thresholded alerts. This prototype has no measured Wazuh feature comparison. SSH ingestion supports a file-based auth log or explicit `--auth-journal`; journal read permission is required for the latter.
+The panel shows counts by event kind, event time, source, subject and allowed metadata, plus thresholded alerts. This prototype has no measured Wazuh feature comparison. SSH ingestion supports a file-based auth log or explicit `--auth-journal`; journal read permission is required for the latter.
 
 JSON Lines and Syslog text export use a separate `sentinel-export` executable. It never runs with the collector or agent and creates only an explicitly named local output file with mode 0600. No automatic external destination is configured.
 
