@@ -99,7 +99,11 @@ A small, auditable local core comes first. The next engineering milestones are:
 - Optional operator-approved response integration with Magnolia Firewall, eBPF/XDP or nftables, with allowlists, safeguards, expiry, rollback and audit history.
 - Repeatable Linux deployments, stronger monitoring and documented security-control mapping.
 
-These are development goals, not shipped capabilities or regulatory certifications. The workspace declares MIT in Cargo metadata; repository history and licensing must be reviewed before a public release.
+These are development goals, not shipped capabilities or regulatory certifications. The source is released under the [MIT License](LICENSE).
+
+## Release notes
+
+See [v0.1.0](docs/release-v0.1.0.md) for the first open-source release scope and limitations.
 
 ## Development
 
