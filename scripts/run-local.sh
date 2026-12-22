@@ -17,7 +17,11 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-"$here/target/release/sentinel-collector" --socket "$state/events.sock" --db "$state/events.sqlite" --panel "$panel" &
+collector_args=(--socket "$state/events.sock" --db "$state/events.sqlite" --panel "$panel")
+if [[ -n "${SENTINEL_RULES_FILE:-}" ]]; then
+  collector_args+=(--rules "$SENTINEL_RULES_FILE")
+fi
+"$here/target/release/sentinel-collector" "${collector_args[@]}" &
 collector_pid=$!
 for _ in {1..50}; do
   [[ -S "$state/events.sock" ]] && break

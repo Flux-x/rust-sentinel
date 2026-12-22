@@ -1,0 +1,18 @@
+# Local alert-only policy. Opt in using collector --rules rules/default.toml.
+# The agent continues to collect enabled event kinds even when an alert is disabled.
+[ssh_failures]
+enabled = true
+threshold = 5
+window_seconds = 60
+
+[new_listener]
+enabled = true
+
+[unexpected_connection]
+enabled = true
+# Empty means metadata only: no destination alerts. Add approved IPs explicitly.
+# This is sampled remote-endpoint metadata, not a direction-aware egress rule.
+allowed_remote = []
+
+[file_changed]
+enabled = true

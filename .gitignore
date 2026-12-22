@@ -6,3 +6,12 @@
 __pycache__/
 graphify-out/cache/
 graphify-out/.graphify_build_state.json
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.jsonl
+*.syslog
+*.log
+.env.*
+!.env.example

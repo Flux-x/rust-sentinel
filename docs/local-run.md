@@ -2,6 +2,16 @@
 
 Quick start after installing Rust/Cargo and Python 3: `bash scripts/run-local.sh`.
 Pass files to watch as arguments, for example `bash scripts/run-local.sh "$HOME/config.ini"`.
+With an explicit rules file:
+
+\`\`\`bash
+SENTINEL_RULES_FILE=rules/default.toml bash scripts/run-local.sh
+\`\`\`
+
+The collector also accepts \`--rules PATH\` on its own command line. The
+sample rule file is validated at startup and uses the existing alert defaults;
+remote endpoint warnings are opt-in via a nonempty allowed IP list.
+
 Ctrl+C stops both processes. The state directory defaults to
 `~/.local/state/rust-sentinel` and has mode 0700.
 

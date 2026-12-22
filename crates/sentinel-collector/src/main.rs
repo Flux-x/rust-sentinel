@@ -90,11 +90,85 @@ fn open_db(path: &Path) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RuleSwitch {
+    enabled: bool,
+}
+
+impl Default for RuleSwitch {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SshRule {
+    enabled: bool,
+    threshold: i64,
+    window_seconds: i64,
+}
+
+impl Default for SshRule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold: 5,
+            window_seconds: 60,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ConnectionRule {
+    enabled: bool,
+    allowed_remote: Vec<String>,
+}
+
+impl Default for ConnectionRule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allowed_remote: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RuleConfig {
+    ssh_failures: SshRule,
+    new_listener: RuleSwitch,
+    unexpected_connection: ConnectionRule,
+    file_changed: RuleSwitch,
+}
+
+fn parse_rules(text: &str) -> Result<RuleConfig, Box<dyn std::error::Error>> {
+    let rules: RuleConfig = toml::from_str(text)?;
+    if !(1..=10_000).contains(&rules.ssh_failures.threshold)
+        || !(1..=3_600).contains(&rules.ssh_failures.window_seconds)
+    {
+        return Err("SSH threshold must be 1..10000 and window_seconds 1..3600".into());
+    }
+    if rules
+        .unexpected_connection
+        .allowed_remote
+        .iter()
+        .any(|ip| ip.parse::<std::net::IpAddr>().is_err())
+    {
+        return Err("rule allowed_remote entries must be IP addresses".into());
+    }
+    Ok(rules)
+}
+
 #[derive(Clone)]
 struct Limits {
     max_events: i64,
     max_alerts: i64,
     allowed_remote: Vec<String>,
+    rules: RuleConfig,
 }
 
 impl Default for Limits {
@@ -103,6 +177,7 @@ impl Default for Limits {
             max_events: 100_000,
             max_alerts: 10_000,
             allowed_remote: Vec::new(),
+            rules: RuleConfig::default(),
         }
     }
 }
@@ -164,19 +239,20 @@ fn record_inner(db: &Connection, e: &Event, limits: &Limits) -> rusqlite::Result
         prune(db, limits)?;
     }
     let (alert_kind, count) = match e.kind.as_str() {
-        "listener_seen" if new_listener => ("new_listener", 1),
+        "listener_seen" if new_listener && limits.rules.new_listener.enabled => ("new_listener", 1),
         "connection_seen"
-            if !limits.allowed_remote.is_empty()
+            if limits.rules.unexpected_connection.enabled
+                && !limits.allowed_remote.is_empty()
                 && e.details
                     .get("remote_addr")
                     .is_some_and(|addr| !limits.allowed_remote.contains(addr)) =>
         {
             ("unexpected_connection", 1)
         }
-        "file_changed" => ("file_changed", 1),
-        "ssh_auth_failure" => {
-            let count: i64 = db.query_row("SELECT count(*) FROM events WHERE kind='ssh_auth_failure' AND subject=?1 AND ts>=?2", params![rule_subject, now - 60], |r| r.get(0))?;
-            if count < 5 {
+        "file_changed" if limits.rules.file_changed.enabled => ("file_changed", 1),
+        "ssh_auth_failure" if limits.rules.ssh_failures.enabled => {
+            let count: i64 = db.query_row("SELECT count(*) FROM events WHERE kind='ssh_auth_failure' AND subject=?1 AND ts>=?2", params![rule_subject, now - limits.rules.ssh_failures.window_seconds], |r| r.get(0))?;
+            if count < limits.rules.ssh_failures.threshold {
                 return Ok(false);
             }
             ("ssh_failures", count)
@@ -405,6 +481,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut panel = String::from("127.0.0.1:8787");
     let mut webhook: Option<String> = None;
     let mut limits = Limits::default();
+    let mut rules_path: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let value = args.next().ok_or("missing option value")?;
@@ -416,8 +493,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--max-events" => limits.max_events = value.parse()?,
             "--max-alerts" => limits.max_alerts = value.parse()?,
             "--allowed-remote" => limits.allowed_remote.push(value),
+            "--rules" => {
+                if rules_path.replace(PathBuf::from(value)).is_some() {
+                    return Err("only one --rules file is supported".into());
+                }
+            }
             _ => return Err(format!("unknown option: {arg}").into()),
         }
+    }
+    if let Some(path) = rules_path {
+        let mut bytes = Vec::new();
+        fs::File::open(path)?.take(65_537).read_to_end(&mut bytes)?;
+        if bytes.len() > 65_536 {
+            return Err("rules file too large".into());
+        }
+        limits.rules = parse_rules(std::str::from_utf8(&bytes)?)?;
+        limits
+            .allowed_remote
+            .extend(limits.rules.unexpected_connection.allowed_remote.clone());
+    }
+    if limits.rules.ssh_failures.threshold > limits.max_events {
+        return Err("SSH rule threshold exceeds event retention".into());
     }
     if !panel.starts_with("127.0.0.1:") && !panel.starts_with("[::1]:") {
         return Err("panel must bind loopback".into());
@@ -517,6 +613,45 @@ mod tests {
     }
 
     #[test]
+    fn rule_config_changes_threshold_and_switches() {
+        let rules = parse_rules(
+            "[ssh_failures]\nthreshold = 2\nwindow_seconds = 30\n[new_listener]\nenabled = false",
+        )
+        .unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE events(id INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,subject TEXT,source TEXT,details_json TEXT);CREATE TABLE alerts(id INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,subject TEXT,count INTEGER);CREATE TABLE known_listeners(subject TEXT PRIMARY KEY,first_seen INTEGER);CREATE TABLE alert_suppression(kind TEXT,subject TEXT,ts INTEGER,PRIMARY KEY(kind,subject));").unwrap();
+        let limits = Limits {
+            rules,
+            ..Limits::default()
+        };
+        let mut event = Event {
+            schema_version: 1,
+            timestamp: Utc::now().to_rfc3339(),
+            source: "synthetic".into(),
+            kind: "ssh_auth_failure".into(),
+            subject: "fixture".into(),
+            details: BTreeMap::new(),
+        };
+        assert!(!record(&db, &event, &limits).unwrap());
+        assert!(record(&db, &event, &limits).unwrap());
+        event.kind = "listener_seen".into();
+        assert!(!record(&db, &event, &limits).unwrap());
+    }
+
+    #[test]
+    fn invalid_rule_configs_fail_closed() {
+        for text in [
+            "[ssh_failures]\nthreshold = 0",
+            "[ssh_failures]\nwindow_seconds = 3601",
+            "[new_listener]\nenabled = 1",
+            "[unexpected_connection]\nallowed_remote = ['invalid-ip']",
+            "[automatic_blocking]\nenabled = true",
+        ] {
+            assert!(parse_rules(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
     fn pruning_keeps_listener_baseline() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE events(id INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,subject TEXT,source TEXT,details_json TEXT);CREATE TABLE alerts(id INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,subject TEXT,count INTEGER);CREATE TABLE known_listeners(subject TEXT PRIMARY KEY,first_seen INTEGER);CREATE TABLE alert_suppression(kind TEXT,subject TEXT,ts INTEGER,PRIMARY KEY(kind,subject));").unwrap();
@@ -524,6 +659,7 @@ mod tests {
             max_events: 5,
             max_alerts: 5,
             allowed_remote: Vec::new(),
+            rules: RuleConfig::default(),
         };
         let mut event = Event {
             schema_version: 1,
